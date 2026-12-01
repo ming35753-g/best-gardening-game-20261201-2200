@@ -1,80 +1,61 @@
-// Mouse and keyboard input. The garden is played with the mouse: click a bed to use
-// the tool in hand. Keys are shortcuts for the tools and the day button, so a keyboard
-// player never has to reach for the toolbar.
-
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-export const ACTION_MUTE = 4;
-export const ACTION_END_DAY = 8;
+// Sunpatch Garden — pointer and keyboard input. Clicks are queued, never
+// handled inline: the main loop drains the queue once per frame, so fast
+// clicks in a row are never lost, and touch works the same as the mouse.
 
 export function createInput(canvas) {
-  let actions = 0;
-  let mouseX = -1;
-  let mouseY = -1;
-  let mouseDown = false;
-  // Every press is queued, so two quick clicks never collapse into one: the
-  // loop takes one click per frame and works through the queue.
-  let clickQueue = [];
-  let toolKey = null;
-  let seedKey = -1;
+  const queue = [];
+  const pressed = new Set();
+  const held = new Set();
+  let mouse = { x: 0, y: 0, inside: false };
 
-  function toLogical(event) {
-    const rect = canvas.getBoundingClientRect();
+  function toGame(e) {
+    const r = canvas.getBoundingClientRect();
     return {
-      x: ((event.clientX - rect.left) / rect.width) * 1280,
-      y: ((event.clientY - rect.top) / rect.height) * 720,
+      x: ((e.clientX - r.left) * canvas.width) / r.width,
+      y: ((e.clientY - r.top) * canvas.height) / r.height,
     };
   }
 
-  canvas.addEventListener('pointermove', (event) => {
-    const p = toLogical(event);
-    mouseX = p.x;
-    mouseY = p.y;
+  canvas.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    const p = toGame(e);
+    mouse = { x: p.x, y: p.y, inside: true };
+    queue.push({ x: p.x, y: p.y });
   });
-  canvas.addEventListener('pointerdown', (event) => {
-    const p = toLogical(event);
-    mouseX = p.x;
-    mouseY = p.y;
-    mouseDown = true;
-    clickQueue.push({ x: p.x, y: p.y });
-  });
-  canvas.addEventListener('pointerup', () => { mouseDown = false; });
-  canvas.addEventListener('pointerleave', () => { mouseX = -1; mouseY = -1; mouseDown = false; });
 
-  window.addEventListener('keydown', (event) => {
-    if (event.repeat) return;
-    const k = event.key.toLowerCase();
-    if (k === ' ' || k === 'enter') { actions |= ACTION_CONFIRM; event.preventDefault(); }
-    else if (k === 'p' || k === 'escape') actions |= ACTION_PAUSE;
-    else if (k === 'm') actions |= ACTION_MUTE;
-    else if (k === 'e') actions |= ACTION_END_DAY;
-    else if (k === 'w') toolKey = 'water';
-    else if (k === 'h') toolKey = 'harvest';
-    else if (k === 'x') toolKey = 'shovel';
-    else if (k === 's') toolKey = 'spray';
-    else if (k >= '1' && k <= '6') seedKey = Number(k) - 1;
+  canvas.addEventListener("pointermove", (e) => {
+    const p = toGame(e);
+    mouse = { x: p.x, y: p.y, inside: true };
+  });
+
+  canvas.addEventListener("pointerleave", () => {
+    mouse.inside = false;
+  });
+
+  window.addEventListener("keydown", (e) => {
+    const k = e.key.toLowerCase();
+    if (!held.has(k)) pressed.add(k);
+    held.add(k);
+    if (k === " " || k === "arrowup" || k === "arrowdown") e.preventDefault();
+  });
+
+  window.addEventListener("keyup", (e) => {
+    held.delete(e.key.toLowerCase());
   });
 
   return {
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
+    // All clicks since the last frame, in order.
+    drainClicks() {
+      return queue.splice(0, queue.length);
     },
-    takeToolKey() {
-      const taken = toolKey;
-      toolKey = null;
-      return taken;
+    // Keys pressed since the last frame (edge-triggered, no repeats).
+    drainKeys() {
+      const out = Array.from(pressed);
+      pressed.clear();
+      return out;
     },
-    takeSeedKey() {
-      const taken = seedKey;
-      seedKey = -1;
-      return taken;
+    mouse() {
+      return mouse;
     },
-    takeClick() {
-      if (clickQueue.length === 0) return null;
-      return clickQueue.shift();
-    },
-    mouse() { return { x: mouseX, y: mouseY, down: mouseDown }; },
   };
 }

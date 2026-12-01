@@ -1,468 +1,401 @@
-// The garden's rules: beds, crops, water, seasons, pests, weeds, money and goals.
-// The game is turn-based by day: you plant, water and harvest freely during the
-// day, then End Day grows everything overnight. No timers, no pressure.
+// Sunpatch Garden — the pure rules. No DOM, no canvas, no sound in here:
+// a world is plain data, every action returns a small result object, and the
+// whole year is deterministic for a given seed. The UI in main.js and the
+// headless play-test both drive the game through these functions.
 
-import {
-  CROPS, DAYS_PER_SEASON, DRY_DAYS_TO_WILT, DRY_PER_DAY, GARDEN,
-  PEST_CHANCE, PEST_DAYS_TO_EAT, SEASON_GOALS, SEASONS, SPRAY_COST,
-  START_COINS, WATER_ADD, WEED_CHANCE,
-} from './config.js';
+import { CROPS, SEASONS, GAME, START_SEEDS, SCORE } from "./config.js";
+import { makeRng, rngChance } from "./random.js";
 
-export const EVENT_NONE = 0;
-export const EVENT_PLANT = 1;
-export const EVENT_WATER = 2;
-export const EVENT_HARVEST = 4;
-export const EVENT_COIN = 8;
-export const EVENT_SQUASH = 16;
-export const EVENT_SHOVEL = 32;
-export const EVENT_ERROR = 64;
-export const EVENT_GOAL = 128;
-export const EVENT_DAY = 256;
-export const EVENT_WIN = 512;
-export const EVENT_OVER = 1024;
-export const EVENT_SPROUT = 2048;
-export const EVENT_RAIN = 4096;
-export const EVENT_BEE = 8192;
+export function seasonIndex(day) {
+  return Math.min(SEASONS.length - 1, Math.floor((day - 1) / GAME.daysPerSeason));
+}
 
-const PLOT_COUNT = GARDEN.cols * GARDEN.rows;
+export function seasonOf(day) {
+  return SEASONS[seasonIndex(day)];
+}
 
-function emptyPlot() {
+export function cropById(id) {
+  return CROPS.find((c) => c.id === id);
+}
+
+export function isInSeason(crop, day) {
+  return crop.seasons.includes(seasonOf(day).id);
+}
+
+// Bees arrive once a sunflower is blooming (half grown or more).
+export function beesActive(world) {
+  return world.beds.some((b) => b.crop === "sunflower" && b.growth >= 1.5);
+}
+
+export function isRipe(bed) {
+  if (!bed.crop) return false;
+  return bed.growth >= cropById(bed.crop).days;
+}
+
+export function basketCount(world) {
+  return Object.values(world.basket).reduce((a, n) => a + n, 0);
+}
+
+export function basketValue(world) {
+  return Object.entries(world.basket).reduce(
+    (sum, [id, n]) => sum + n * cropById(id).sell,
+    0,
+  );
+}
+
+export function seedCount(world) {
+  return Object.values(world.seeds).reduce((a, n) => a + n, 0);
+}
+
+export function growingCount(world) {
+  return world.beds.filter((b) => b.crop).length;
+}
+
+function rollWeather(rng, day) {
+  const season = seasonOf(day);
+  return rngChance(rng, GAME.rainChance[season.id]) ? "rain" : "sun";
+}
+
+function emptyBed() {
   return {
-    crop: null, growth: 0, moisture: 40, weed: false,
-    pest: false, pestDays: 0, dryDays: 0, wilted: false,
+    crop: null,
+    growth: 0,
+    moisture: 40,
+    dryDays: 0,
+    wilted: false,
+    weed: false,
+    aphids: false,
   };
 }
 
-function pickWeather(random) {
-  const roll = random();
-  if (roll < 0.2) return 'rainy';
-  if (roll < 0.45) return 'cloudy';
-  return 'sunny';
-}
-
-export function createWorld(random) {
-  const state = {
+export function createWorld(seed) {
+  const rng = makeRng(seed);
+  const world = {
+    seed,
     day: 1,
-    coins: START_COINS,
-    score: 0,
-    totalEarned: 0,
-    totalHarvests: 0,
-    seeds: { radish: 3, lettuce: 2, carrot: 0, sunflower: 0, tomato: 0, pumpkin: 0 },
+    coins: GAME.startCoins,
+    seeds: { ...START_SEEDS },
     basket: {},
-    plots: [],
-    weather: 'sunny',
-    forecast: 'sunny',
-    tool: 'seed',
-    seedIndex: 0,
-    seasonHarvests: 0,
-    seasonEarned: 0,
-    seasonCarrots: 0,
-    goalDone: false,
-    goalsDone: 0,
-    over: null,
-    night: false,
-    nightReport: [],
-    particles: [],
-    bees: [],
-    toast: '',
-    toastUntil: 0,
-    time: 0,
-    hints: { plant: false, water: false, harvest: false, endDay: false },
+    sprays: GAME.startSprays,
+    beds: Array.from({ length: GAME.beds }, () => emptyBed()),
+    harvested: 0,
+    coinsEarned: 0,
+    seasonHarvested: 0,
+    goals: [false, false, false, false],
+    phase: "play", // play | won | bankrupt
+    weather: "sun",
+    rainedToday: false,
+    score: 0,
+    _rng: rng,
+  };
+  world.weather = rollWeather(rng, 1);
+  if (world.weather === "rain") {
+    world.rainedToday = true;
+    world.beds.forEach((b) => {
+      b.moisture = 100;
+    });
+  }
+  return world;
+}
+
+// ---- Player actions. Each returns { ok, reason?, ... } and mutates nothing
+// else. The UI turns a failed action into a toast and an error buzz.
+
+export function plant(world, bedIndex, cropId) {
+  if (world.phase !== "play") return { ok: false, reason: "not-playing" };
+  const bed = world.beds[bedIndex];
+  if (!bed) return { ok: false, reason: "no-bed" };
+  const crop = cropById(cropId);
+  if (!crop) return { ok: false, reason: "no-crop" };
+  if (bed.crop) return { ok: false, reason: "occupied" };
+  if (bed.weed) return { ok: false, reason: "weed" };
+  if ((world.seeds[cropId] || 0) <= 0) return { ok: false, reason: "no-seed" };
+  world.seeds[cropId] -= 1;
+  bed.crop = cropId;
+  bed.growth = 0;
+  bed.dryDays = 0;
+  bed.wilted = false;
+  bed.aphids = false;
+  return { ok: true, crop: cropId };
+}
+
+export function water(world, bedIndex) {
+  if (world.phase !== "play") return { ok: false, reason: "not-playing" };
+  const bed = world.beds[bedIndex];
+  if (!bed) return { ok: false, reason: "no-bed" };
+  const saved = bed.wilted;
+  bed.moisture = GAME.waterAmount;
+  if (bed.wilted) {
+    bed.wilted = false;
+    bed.dryDays = 0;
+  }
+  return { ok: true, saved };
+}
+
+export function harvest(world, bedIndex) {
+  if (world.phase !== "play") return { ok: false, reason: "not-playing" };
+  const bed = world.beds[bedIndex];
+  if (!bed) return { ok: false, reason: "no-bed" };
+  if (!bed.crop) return { ok: false, reason: "empty" };
+  if (!isRipe(bed)) return { ok: false, reason: "unripe" };
+  const cropId = bed.crop;
+  world.basket[cropId] = (world.basket[cropId] || 0) + 1;
+  world.harvested += 1;
+  world.seasonHarvested += 1;
+  bed.crop = null;
+  bed.growth = 0;
+  bed.dryDays = 0;
+  bed.wilted = false;
+  bed.aphids = false;
+  return { ok: true, crop: cropId };
+}
+
+export function sellBasket(world) {
+  if (world.phase !== "play") return { ok: false, reason: "not-playing" };
+  const total = basketValue(world);
+  if (total <= 0) return { ok: false, reason: "empty" };
+  world.coins += total;
+  world.coinsEarned += total;
+  world.basket = {};
+  return { ok: true, total };
+}
+
+export function buySeed(world, cropId) {
+  if (world.phase !== "play") return { ok: false, reason: "not-playing" };
+  const crop = cropById(cropId);
+  if (!crop) return { ok: false, reason: "no-crop" };
+  if (world.coins < crop.seed) return { ok: false, reason: "poor" };
+  world.coins -= crop.seed;
+  world.seeds[cropId] = (world.seeds[cropId] || 0) + 1;
+  return { ok: true, crop: cropId, cost: crop.seed };
+}
+
+export function spray(world, bedIndex) {
+  if (world.phase !== "play") return { ok: false, reason: "not-playing" };
+  const bed = world.beds[bedIndex];
+  if (!bed) return { ok: false, reason: "no-bed" };
+  if (!bed.aphids) return { ok: false, reason: "no-pests" };
+  if (world.sprays <= 0) return { ok: false, reason: "no-spray" };
+  bed.aphids = false;
+  world.sprays -= 1;
+  return { ok: true };
+}
+
+export function shovel(world, bedIndex) {
+  if (world.phase !== "play") return { ok: false, reason: "not-playing" };
+  const bed = world.beds[bedIndex];
+  if (!bed) return { ok: false, reason: "no-bed" };
+  if (!bed.weed) return { ok: false, reason: "no-weed" };
+  bed.weed = false;
+  return { ok: true };
+}
+
+export function squash(world, bedIndex) {
+  if (world.phase !== "play") return { ok: false, reason: "not-playing" };
+  const bed = world.beds[bedIndex];
+  if (!bed) return { ok: false, reason: "no-bed" };
+  if (!bed.aphids) return { ok: false, reason: "no-pests" };
+  bed.aphids = false;
+  return { ok: true };
+}
+
+// ---- Night: growth, drying, wilting, then a new morning with weather,
+// aphids and weeds. Returns a report the night screen shows the player.
+
+export function computeScore(world) {
+  const goalsDone = world.goals.filter(Boolean).length;
+  return world.coinsEarned + world.harvested * SCORE.perCrop + goalsDone * SCORE.perGoal;
+}
+
+function checkBankrupt(world) {
+  if (world.phase !== "play") return;
+  if (
+    world.coins <= 0 &&
+    seedCount(world) === 0 &&
+    growingCount(world) === 0 &&
+    basketCount(world) === 0
+  ) {
+    world.phase = "bankrupt";
+    world.score = computeScore(world);
+  }
+}
+
+export function endDay(world) {
+  if (world.phase !== "play") return null;
+  const report = {
+    day: world.day,
+    season: seasonOf(world.day).name,
+    weather: world.weather,
+    grown: 0,
+    wilted: [],
+    newAphids: [],
+    newWeeds: [],
+    rained: world.weather === "rain",
+    seasonEnded: false,
+    goalMet: false,
+    goalNeed: 0,
+    goalGot: 0,
   };
 
-  function seasonOf(day) { return Math.floor((day - 1) / DAYS_PER_SEASON) % SEASONS.length; }
-  function season() { return seasonOf(state.day); }
-  function dayInSeason() { return ((state.day - 1) % DAYS_PER_SEASON) + 1; }
-  function cropDef(id) { return CROPS.find((c) => c.id === id); }
-  function cheapestSeed() { return Math.min(...CROPS.map((c) => c.seedCost)); }
-  function goal() { return SEASON_GOALS[season()]; }
-
-  function toast(text, seconds = 3) {
-    state.toast = text;
-    state.toastUntil = state.time + seconds;
-  }
-
-  function addParticles(x, y, kind, n) {
-    for (let i = 0; i < n; i += 1) {
-      state.particles.push({
-        x: x + (random() - 0.5) * 60, y: y + (random() - 0.5) * 30,
-        vx: (random() - 0.5) * 40, vy: -30 - random() * 50,
-        life: 0.7 + random() * 0.4, age: 0, kind,
-      });
+  const bees = beesActive(world);
+  world.beds.forEach((bed, i) => {
+    if (!bed.crop) return;
+    const crop = cropById(bed.crop);
+    // A bed that starts the night dry counts toward wilting.
+    if (bed.moisture < GAME.dryLimit) {
+      bed.dryDays += 1;
+    } else {
+      bed.dryDays = 0;
     }
-  }
-
-  function plotCenter(index) {
-    const col = index % GARDEN.cols;
-    const row = Math.floor(index / GARDEN.cols);
-    return {
-      x: GARDEN.x + col * (GARDEN.plotW + GARDEN.gapX) + GARDEN.plotW / 2,
-      y: GARDEN.y + row * (GARDEN.plotH + GARDEN.gapY) + GARDEN.plotH / 2,
-    };
-  }
-
-  function checkGoal() {
-    if (state.goalDone || state.over) return EVENT_NONE;
-    if (goal().check(state)) {
-      state.goalDone = true;
-      state.goalsDone += 1;
-      state.coins += goal().reward;
-      state.totalEarned += goal().reward;
-      toast(`Season goal done! +${goal().reward} coins`, 4);
-      return EVENT_GOAL;
+    // Aphids block growth; a wilted crop cannot grow either.
+    if (!bed.aphids && !bed.wilted && bed.moisture >= GAME.moistNeed) {
+      let rate = isInSeason(crop, world.day) ? 1 : GAME.outOfSeasonRate;
+      if (bees) rate *= GAME.beeBoost;
+      bed.growth = Math.min(crop.days, bed.growth + rate);
+      report.grown += 1;
     }
-    return EVENT_NONE;
+    bed.moisture = Math.max(0, bed.moisture - GAME.moistureDecay);
+    if (bed.dryDays >= 2 && !bed.wilted) {
+      bed.wilted = true;
+      report.wilted.push(i);
+    }
+  });
+
+  // Did a season just end? Judge its goal, then start the next count.
+  const endingSeason = seasonIndex(world.day);
+  const seasonEnds = world.day % GAME.daysPerSeason === 0;
+  if (seasonEnds) {
+    report.seasonEnded = true;
+    report.goalNeed = SEASONS[endingSeason].goal;
+    report.goalGot = world.seasonHarvested;
+    if (world.seasonHarvested >= SEASONS[endingSeason].goal) {
+      world.goals[endingSeason] = true;
+      report.goalMet = true;
+    }
+    world.seasonHarvested = 0;
   }
 
-  function checkBankrupt() {
-    if (state.over) return EVENT_NONE;
-    const hasSeeds = Object.values(state.seeds).some((n) => n > 0);
-    const hasCrops = state.plots.some((p) => p.crop !== null);
-    const hasBasket = Object.values(state.basket).some((n) => n > 0);
-    if (!hasSeeds && !hasCrops && !hasBasket && state.coins < cheapestSeed()) {
-      state.over = 'bankrupt';
-      return EVENT_OVER;
-    }
-    return EVENT_NONE;
+  world.day += 1;
+
+  if (world.day > GAME.totalDays) {
+    world.phase = "won";
+    world.score = computeScore(world);
+    return report;
   }
 
-  function reset() {
-    state.day = 1;
-    state.coins = START_COINS;
-    state.score = 0;
-    state.totalEarned = 0;
-    state.totalHarvests = 0;
-    state.seeds = { radish: 3, lettuce: 2, carrot: 0, sunflower: 0, tomato: 0, pumpkin: 0 };
-    state.basket = {};
-    state.plots = Array.from({ length: PLOT_COUNT }, () => emptyPlot());
-    state.weather = 'sunny';
-    state.forecast = pickWeather(random);
-    state.tool = 'seed';
-    state.seedIndex = 0;
-    state.seasonHarvests = 0;
-    state.seasonEarned = 0;
-    state.seasonCarrots = 0;
-    state.goalDone = false;
-    state.goalsDone = 0;
-    state.over = null;
-    state.night = false;
-    state.nightReport = [];
-    state.particles = [];
-    state.bees = [];
-    state.toast = '';
-    state.toastUntil = 0;
-    state.time = 0;
-    state.hints = { plant: false, water: false, harvest: false, endDay: false };
-    // A few starter bees drift over the garden.
-    for (let i = 0; i < 2; i += 1) {
-      state.bees.push({ x: 200 + random() * 800, y: 150 + random() * 300, t: random() * 10, speed: 0.6 + random() * 0.5 });
-    }
-    toast('Welcome to Sunpatch Garden! Plant a seed to begin.', 4);
+  // A new morning: weather first (rain waters every bed for free), then
+  // aphids on planted beds and weeds on empty ones.
+  world.weather = rollWeather(world._rng, world.day);
+  world.rainedToday = world.weather === "rain";
+  if (world.weather === "rain") {
+    world.beds.forEach((b) => {
+      b.moisture = 100;
+    });
   }
-
-  function plotAt(x, y) {
-    for (let i = 0; i < PLOT_COUNT; i += 1) {
-      const col = i % GARDEN.cols;
-      const row = Math.floor(i / GARDEN.cols);
-      const px = GARDEN.x + col * (GARDEN.plotW + GARDEN.gapX);
-      const py = GARDEN.y + row * (GARDEN.plotH + GARDEN.gapY);
-      if (x >= px && x <= px + GARDEN.plotW && y >= py && y <= py + GARDEN.plotH) return i;
+  world.beds.forEach((bed, i) => {
+    if (bed.crop && !bed.aphids && rngChance(world._rng, GAME.aphidChance)) {
+      bed.aphids = true;
+      report.newAphids.push(i);
     }
-    return -1;
+    if (!bed.crop && !bed.weed && rngChance(world._rng, GAME.weedChance)) {
+      bed.weed = true;
+      report.newWeeds.push(i);
+    }
+  });
+
+  checkBankrupt(world);
+  return report;
+}
+
+// ---- Autopilot: a sensible tending player, used by the screenshot staging
+// and the headless play-test. It plays the real rules: squash, shovel,
+// harvest, plant in-season crops, water, sell, end the day.
+
+export function autopilotDay(world, opts) {
+  const o = { sellAt: 6, doHarvest: true, ...(opts || {}) };
+  if (world.phase !== "play") return null;
+  // Pests and weeds first, so nothing blocks the day.
+  world.beds.forEach((bed, i) => {
+    if (bed.aphids) squash(world, i);
+    if (bed.weed) shovel(world, i);
+  });
+  // Harvest what's ripe, then sell a full basket.
+  if (o.doHarvest) {
+    world.beds.forEach((bed, i) => {
+      if (isRipe(bed)) harvest(world, i);
+    });
   }
-
-  /** Plant the selected seed in a plot. */
-  function plant(index) {
-    const plot = state.plots[index];
-    const def = CROPS[state.seedIndex];
-    if (plot.crop !== null) { toast('Something already grows here.'); return EVENT_ERROR; }
-    if (plot.weed) { toast('Clear the weeds with the shovel first.'); return EVENT_ERROR; }
-    if ((state.seeds[def.id] ?? 0) <= 0) { toast(`No ${def.name} seeds — click its card to buy one.`); return EVENT_ERROR; }
-    state.seeds[def.id] -= 1;
-    plot.crop = def.id;
-    plot.growth = 0;
-    plot.moisture = Math.max(plot.moisture, 35);
-    plot.dryDays = 0;
-    plot.wilted = false;
-    const c = plotCenter(index);
-    addParticles(c.x, c.y, 'leaf', 6);
-    if (!state.hints.plant) {
-      state.hints.plant = true;
-      toast('Planted! Now water it with the watering can (W).', 3.5);
+  if (basketCount(world) >= o.sellAt) sellBasket(world);
+  // Plant every empty bed. Rank crops: in-season first; among those, the
+  // ones that ripen before this season ends first (a slow crop planted late
+  // in a season counts toward the next season's goal instead); then the
+  // best profit per day. Never plant a crop that cannot ripen before the
+  // year ends — those seeds would be wasted.
+  //
+  // Ripening time is counted honestly night by night, because a crop planted
+  // on a season's last day grows most of its nights in the next season, at
+  // that season's rate (a summer-only sunflower planted on day 8 needs five
+  // nights, a carrot three — the carrot is the right plant that day).
+  const seasonEndDay =
+    (Math.floor((world.day - 1) / GAME.daysPerSeason) + 1) * GAME.daysPerSeason;
+  const boost = beesActive(world) ? GAME.beeBoost : 1;
+  function nightsToRipe(crop, fromDay) {
+    let need = crop.days;
+    let nights = 0;
+    let d = fromDay;
+    while (need > 0 && nights < 20) {
+      need -= (isInSeason(crop, d) ? 1 : GAME.outOfSeasonRate) * boost;
+      nights += 1;
+      d += 1;
     }
-    return EVENT_PLANT;
+    return nights;
   }
-
-  /** Water a plot. */
-  function water(index) {
-    const plot = state.plots[index];
-    plot.moisture = Math.min(100, plot.moisture + WATER_ADD);
-    if (plot.wilted) {
-      plot.wilted = false;
-      plot.dryDays = 0;
-      toast('Saved from wilting!');
+  const ranked = CROPS.slice().sort((a, b) => {
+    const aIn = isInSeason(a, world.day) ? 0 : 1;
+    const bIn = isInSeason(b, world.day) ? 0 : 1;
+    if (aIn !== bIn) return aIn - bIn;
+    const aFit = world.day + nightsToRipe(a, world.day) <= seasonEndDay ? 0 : 1;
+    const bFit = world.day + nightsToRipe(b, world.day) <= seasonEndDay ? 0 : 1;
+    if (aFit !== bFit) return aFit - bFit;
+    // A crop that cannot ripen this season is planted for the next one, so
+    // among those the fastest ripener wins over the most profitable.
+    if (aFit === 1) {
+      const n = nightsToRipe(a, world.day) - nightsToRipe(b, world.day);
+      if (n !== 0) return n;
     }
-    const c = plotCenter(index);
-    addParticles(c.x, c.y - 10, 'drop', 10);
-    if (!state.hints.water) {
-      state.hints.water = true;
-      toast('Watered! Crops grow overnight when their soil is moist.', 3.5);
-    }
-    return EVENT_WATER;
-  }
-
-  /** Harvest a mature crop into the basket. */
-  function harvest(index) {
-    const plot = state.plots[index];
-    if (plot.crop === null) { toast('Nothing to harvest here.'); return EVENT_ERROR; }
-    const def = cropDef(plot.crop);
-    if (plot.growth < def.growDays) {
-      toast(`${def.name} is not ripe yet — ${Math.ceil(def.growDays - plot.growth)} day(s) to go.`);
-      return EVENT_ERROR;
-    }
-    state.basket[def.id] = (state.basket[def.id] ?? 0) + def.yield;
-    state.totalHarvests += def.yield;
-    state.seasonHarvests += def.yield;
-    if (def.id === 'carrot') state.seasonCarrots += def.yield;
-    const c = plotCenter(index);
-    addParticles(c.x, c.y - 10, 'spark', 10);
-    addParticles(c.x, c.y, 'leaf', 4);
-    plot.crop = null;
-    plot.growth = 0;
-    plot.pest = false;
-    plot.pestDays = 0;
-    if (!state.hints.harvest) {
-      state.hints.harvest = true;
-      toast('Harvested! Sell your basket at the market stall (bottom right).', 4);
-    }
-    return EVENT_HARVEST | checkGoal();
-  }
-
-  /** Clear weeds (or a dead crop) with the shovel. */
-  function clear(index) {
-    const plot = state.plots[index];
-    if (plot.weed) {
-      plot.weed = false;
-      const c = plotCenter(index);
-      addParticles(c.x, c.y, 'leaf', 6);
-      return EVENT_SHOVEL;
-    }
-    if (plot.crop !== null && plot.wilted) {
-      plot.crop = null;
-      plot.growth = 0;
-      plot.wilted = false;
-      toast('Cleared the wilted crop.');
-      return EVENT_SHOVEL;
-    }
-    if (plot.crop !== null) { toast('That crop is still growing — the shovel is for weeds.'); return EVENT_ERROR; }
-    toast('Nothing to clear here.');
-    return EVENT_ERROR;
-  }
-
-  /** Spray every pest in the garden at once. */
-  function sprayAll() {
-    const pests = state.plots.filter((p) => p.pest).length;
-    if (pests === 0) { toast('No pests in the garden right now.'); return EVENT_ERROR; }
-    if (state.coins < SPRAY_COST) { toast(`Spray costs ${SPRAY_COST} coins.`); return EVENT_ERROR; }
-    state.coins -= SPRAY_COST;
-    for (const p of state.plots) { p.pest = false; p.pestDays = 0; }
-    toast(`Sprayed away ${pests} pest${pests > 1 ? 's' : ''}.`);
-    return EVENT_SQUASH;
-  }
-
-  /** Sell everything in the basket. */
-  function sellBasket() {
-    let total = 0;
-    let count = 0;
-    for (const [id, n] of Object.entries(state.basket)) {
-      if (n <= 0) continue;
-      total += cropDef(id).sell * n;
-      count += n;
-    }
-    if (count === 0) { toast('Your basket is empty — harvest something first.'); return EVENT_ERROR; }
-    state.basket = {};
-    state.coins += total;
-    state.totalEarned += total;
-    state.seasonEarned += total;
-    return EVENT_COIN | checkGoal();
-  }
-
-  /** Buy one seed of the selected crop (or the named one). */
-  function buySeed(index) {
-    const def = CROPS[index];
-    if (state.coins < def.seedCost) { toast(`Not enough coins for ${def.name} seeds.`); return EVENT_ERROR; }
-    state.coins -= def.seedCost;
-    state.seeds[def.id] = (state.seeds[def.id] ?? 0) + 1;
-    state.seedIndex = index;
-    state.tool = 'seed';
-    return EVENT_COIN;
-  }
-
-  /** Use the tool in hand on a plot. Pests block the action: the first click squashes them. */
-  function useTool(index) {
-    if (index < 0 || state.night || state.over) return EVENT_NONE;
-    const plot = state.plots[index];
-    if (plot.pest && state.tool !== 'spray') {
-      plot.pest = false;
-      plot.pestDays = 0;
-      const c = plotCenter(index);
-      addParticles(c.x, c.y - 20, 'squash', 6);
-      toast('Squashed the aphid!');
-      return EVENT_SQUASH;
-    }
-    if (state.tool === 'seed') return plant(index);
-    if (state.tool === 'water') return water(index);
-    if (state.tool === 'harvest') return harvest(index);
-    if (state.tool === 'shovel') return clear(index);
-    return EVENT_NONE;
-  }
-
-  /** End the day: grow crops overnight, roll weather, pests and weeds, then show the night report. */
-  function endDay() {
-    if (state.night || state.over) return EVENT_NONE;
-    const report = [];
-    const hasSunflower = state.plots.some((p) => p.crop === 'sunflower' && cropDef('sunflower').growDays <= p.growth);
-    const rainy = state.forecast === 'rainy';
-    let grew = 0;
-    let wilted = 0;
-    let died = 0;
-    let newPests = 0;
-    let newWeeds = 0;
-
-    for (let i = 0; i < PLOT_COUNT; i += 1) {
-      const plot = state.plots[i];
-      if (rainy) plot.moisture = 100;
-      if (plot.crop !== null) {
-        const def = cropDef(plot.crop);
-        const inSeason = def.seasons.includes(season());
-        const watered = plot.moisture >= 25;
-        if (watered) {
-          let gain = inSeason ? 1 : 0.5;
-          if (hasSunflower) gain += 0.5;
-          const before = plot.growth;
-          plot.growth = Math.min(def.growDays, plot.growth + gain);
-          if (plot.growth >= def.growDays && before < def.growDays) {
-            report.push(`${def.name} is ripe and ready to pick!`);
-          }
-          if (plot.growth > before) grew += 1;
-          plot.dryDays = 0;
-        } else {
-          plot.dryDays += 1;
-          if (plot.dryDays >= DRY_DAYS_TO_WILT && !plot.wilted) {
-            plot.wilted = true;
-            wilted += 1;
-            report.push(`A ${def.name} wilted — water it to save it.`);
-          }
+    return (b.sell - b.seed) / b.days - (a.sell - a.seed) / a.days;
+  });
+  world.beds.forEach((bed, i) => {
+    if (bed.crop || bed.weed) return;
+    for (const crop of ranked) {
+      if (world.day + nightsToRipe(crop, world.day) > GAME.totalDays) continue;
+      if ((world.seeds[crop.id] || 0) > 0) {
+        plant(world, i, crop.id);
+        return;
+      }
+      if (world.coins - crop.seed >= 6) {
+        if (buySeed(world, crop.id).ok) {
+          plant(world, i, crop.id);
+          return;
         }
-        plot.moisture = Math.max(0, plot.moisture - DRY_PER_DAY);
-        if (plot.pest) {
-          plot.pestDays += 1;
-          if (plot.pestDays >= PEST_DAYS_TO_EAT) {
-            plot.growth = Math.max(0, plot.growth - 1);
-            plot.pestDays = 0;
-            if (plot.growth <= 0) {
-              report.push(`Aphids ate a ${def.name} down to nothing.`);
-              plot.crop = null;
-              plot.pest = false;
-              died += 1;
-            } else {
-              report.push(`Aphids nibbled a ${def.name} back a stage.`);
-            }
-          }
-        } else if (random() < PEST_CHANCE) {
-          plot.pest = true;
-          plot.pestDays = 0;
-          newPests += 1;
-        }
-      } else if (!plot.weed && random() < WEED_CHANCE) {
-        plot.weed = true;
-        newWeeds += 1;
       }
     }
+  });
+  // Water every thirsty or wilted bed.
+  world.beds.forEach((bed, i) => {
+    if (bed.crop && (bed.wilted || bed.moisture < 70)) water(world, i);
+  });
+  if (basketCount(world) >= o.sellAt) sellBasket(world);
+  return endDay(world);
+}
 
-    if (grew > 0) report.unshift(`${grew} crop${grew > 1 ? 's' : ''} grew overnight.`);
-    if (newPests > 0) report.push(`${newPests} aphid${newPests > 1 ? 's' : ''} moved in — click them to squash.`);
-    if (newWeeds > 0) report.push(`${newWeeds} weed${newWeeds > 1 ? 's' : ''} sprouted on empty beds.`);
-    if (hasSunflower) report.push('Bees from your sunflowers helped every crop grow.');
-    if (rainy) report.push('Rain soaked every bed — no watering needed today.');
-
-    state.day += 1;
-    state.weather = state.forecast;
-    state.forecast = pickWeather(random);
-    if (state.weather === 'rainy') {
-      for (const p of state.plots) p.moisture = 100;
-    }
-    // Season rollover: fresh goal counters.
-    if (dayInSeason() === 1) {
-      state.seasonHarvests = 0;
-      state.seasonEarned = 0;
-      state.seasonCarrots = 0;
-      state.goalDone = false;
-    }
-    state.nightReport = report;
-    state.night = true;
-    state.score = state.totalEarned + state.totalHarvests * 10 + state.goalsDone * 100;
-    if (state.day > SEASONS.length * DAYS_PER_SEASON) {
-      state.over = 'win';
-      state.night = false;
-      return EVENT_WIN;
-    }
-    if (!state.hints.endDay) {
-      state.hints.endDay = true;
-    }
-    return EVENT_DAY | checkBankrupt();
+// Play a whole year with the autopilot and report what happened.
+export function autopilotYear(seed) {
+  const world = createWorld(seed);
+  let days = 0;
+  while (world.phase === "play" && days < GAME.totalDays + 2) {
+    autopilotDay(world);
+    days += 1;
   }
-
-  /** Leave the night report and start the new day. */
-  function startDay() {
-    if (!state.night) return EVENT_NONE;
-    state.night = false;
-    if (state.weather === 'rainy') return EVENT_RAIN;
-    return EVENT_NONE;
-  }
-
-  /** Real-time animation: particles, bees, toast expiry. */
-  function tick(dt) {
-    state.time += dt;
-    for (const p of state.particles) {
-      p.age += dt;
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      p.vy += 60 * dt;
-    }
-    state.particles = state.particles.filter((p) => p.age < p.life);
-    for (const b of state.bees) {
-      b.t += dt * b.speed;
-      b.x += Math.sin(b.t * 1.7) * 26 * dt;
-      b.y += Math.cos(b.t * 2.3) * 18 * dt;
-      if (b.x < 60) b.x = 60;
-      if (b.x > 1220) b.x = 1220;
-      if (b.y < 130) b.y = 130;
-      if (b.y > 560) b.y = 560;
-    }
-    if (state.toast && state.time > state.toastUntil) state.toast = '';
-  }
-
-  reset();
-
-  return {
-    state,
-    reset,
-    plotAt,
-    plotCenter,
-    useTool,
-    sprayAll,
-    sellBasket,
-    buySeed,
-    endDay,
-    startDay,
-    tick,
-    season,
-    seasonOf,
-    dayInSeason,
-    cropDef,
-    goal,
-    toast,
-    checkBankrupt,
-  };
+  return { world, days, score: computeScore(world) };
 }

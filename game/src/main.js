@@ -1,260 +1,364 @@
-// Boot and the one loop: input is read every frame, the world animates in fixed
-// 1/60 s steps, and the renderer paints what is there. The game moves between four
-// screens: title, play, paused and game over; the night report is an overlay on play.
+// Sunpatch Garden — the loop and the screen state machine. Title → play →
+// night report → … → victory or bankruptcy. Clicks are drained from the
+// input queue once per frame; the world rules live in world.js, the drawing
+// in render.js, and this file only wires them together.
 //
-// ?seed=N fixes the weather, pests and weeds. ?shot=start|play|harvest|end (with
-// &seed=N) stages that scene instead of running the loop, paints it twice and sets
-// window.__shotReady for a screenshot.
-import { BEST_KEY, CROPS, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createAudio } from './audio.js';
+// ?seed=N picks the year's seed (default 7). ?shot=1..4 stages a frozen
+// screenshot frame (see shots.js) and sets window.__shotReady when drawn.
+// window.__sunpatch is the test hook the headless play-test drives.
+
+import { CROPS } from "./config.js";
+import { seedFromString } from "./random.js";
 import {
-  createWorld, EVENT_BEE, EVENT_COIN, EVENT_DAY, EVENT_ERROR, EVENT_GOAL,
-  EVENT_HARVEST, EVENT_OVER, EVENT_PLANT, EVENT_RAIN, EVENT_SHOVEL,
-  EVENT_SPROUT, EVENT_SQUASH, EVENT_WATER, EVENT_WIN,
-} from './world.js';
-import {
-  ACTION_CONFIRM, ACTION_END_DAY, ACTION_MUTE, ACTION_PAUSE, createInput,
-} from './input.js';
-import {
-  BUTTONS, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE,
-  createRenderer, hitButton, hitTest,
-} from './render.js';
-import { stageShot } from './shots.js';
+  createWorld, plant, water, harvest, sellBasket, buySeed, spray, shovel,
+  squash, endDay, autopilotDay, autopilotYear, computeScore, isRipe,
+  basketCount, basketValue, cropById,
+} from "./world.js";
+import { draw, LAYOUT } from "./render.js";
+import { createInput } from "./input.js";
+import { sfx, ensureAudio, startPad, setMuted } from "./audio.js";
+import { buildShot } from "./shots.js";
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped. */
-const MAX_FRAME = 0.25;
+const params = new URLSearchParams(location.search);
+const seedParam = params.get("seed") || "7";
+const seed = /^\d+$/.test(seedParam) ? parseInt(seedParam, 10) : seedFromString(seedParam);
+const shotParam = params.get("shot");
+const shotMode = shotParam !== null;
 
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const input = createInput(canvas);
 
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
-const audio = createAudio();
+let world = createWorld(seed);
+let screen = "title"; // title | play | night | victory | bankrupt
+let tool = "hand"; // hand | plant | water | spray | shovel
+let selectedCrop = "radish";
+let nightReport = null;
+let particles = [];
+let toasts = [];
+let paused = false;
+let muted = false;
+let taught = { plant: false, water: false, harvest: false };
+let stagedMouse = { x: 640, y: 400, inside: false };
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
+function toast(text) {
+  toasts.push({ text, life: 3.2 });
+  if (toasts.length > 3) toasts.shift();
+}
+
+function burst(x, y, color, n, kind) {
+  for (let i = 0; i < n; i++) {
+    particles.push({
+      x, y,
+      vx: (Math.random() - 0.5) * 120,
+      vy: kind === "drop" ? 120 + Math.random() * 80 : -40 - Math.random() * 60,
+      life: 0.7 + Math.random() * 0.4,
+      maxLife: 1.1,
+      size: kind === "spark" ? 5 + Math.random() * 4 : 3 + Math.random() * 3,
+      color, kind,
+    });
   }
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
-  }
+function bedCenter(i) {
+  const r = LAYOUT.beds[i];
+  return { x: r.x + r.w / 2, y: r.y + r.h / 2 };
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best, { x: scene.mouseX ?? -1, y: scene.mouseY ?? -1, down: false }, world.state.time);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
+function hit(rect, x, y) {
+  return x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h;
 }
 
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
-  // A read-only handle for headless play-tests; the game itself never reads it.
-  window.__sunpatch = world;
+// ---- Click handling: one function per screen, same code the player uses. ----
 
-  function announce(message) {
-    status.textContent = message;
+function startGame() {
+  ensureAudio();
+  startPad();
+  screen = "play";
+  toast("Pick a seed card, then click a bed to plant. Water every day!");
+}
+
+function doEndDay() {
+  const report = endDay(world);
+  if (!report) return;
+  if (world.phase === "won") {
+    screen = "victory";
+    sfx.win();
+    return;
   }
-
-  function playSound(events) {
-    if (events & EVENT_PLANT) audio.plant();
-    if (events & EVENT_WATER) audio.water();
-    if (events & EVENT_HARVEST) audio.harvest();
-    if (events & EVENT_COIN) audio.coin();
-    if (events & EVENT_SQUASH) audio.squash();
-    if (events & EVENT_SHOVEL) audio.shovel();
-    if (events & EVENT_ERROR) audio.error();
-    if (events & EVENT_GOAL) audio.goal();
-    if (events & EVENT_DAY) audio.dayEnd();
-    if (events & EVENT_RAIN) audio.rain();
-    if (events & EVENT_SPROUT) audio.sprout();
-    if (events & EVENT_BEE) audio.bee();
-    if (events & EVENT_WIN) audio.win();
-    if (events & EVENT_OVER) audio.lose();
+  if (world.phase === "bankrupt") {
+    screen = "bankrupt";
+    sfx.lose();
+    return;
   }
+  nightReport = report;
+  screen = "night";
+  sfx.day();
+  if (report.rained) sfx.rain();
+}
 
-  function score() {
-    return world.state.totalEarned + world.state.totalHarvests * 10 + world.state.goalsDone * 100;
-  }
+function restart() {
+  world = createWorld(seed);
+  screen = "play";
+  tool = "hand";
+  selectedCrop = "radish";
+  nightReport = null;
+  particles = [];
+  toasts = [];
+  taught = { plant: false, water: false, harvest: false };
+  paused = false;
+  toast("A new year begins — plant with the calendar!");
+}
 
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce('Playing. Plant a seed, water it, harvest it, sell it.');
-  }
-
-  function endGame() {
-    screen = SCREEN_OVER;
-    if (score() > best) {
-      best = score();
-      saveBest(best);
-    }
-    announce(world.state.over === 'win'
-      ? `A year well grown. Score ${score()}. Best ${best}.`
-      : `The garden faded. Score ${score()}. Best ${best}.`);
-  }
-
-  function handleClick(click) {
-    if (!click) return;
-    audio.unlock();
-    const state = world.state;
-    if (screen === SCREEN_TITLE) {
-      if (hitButton(BUTTONS.start, click.x, click.y)) startGame();
-      return;
-    }
-    if (screen === SCREEN_OVER) {
-      if (hitButton(BUTTONS.again, click.x, click.y)) startGame();
-      return;
-    }
-    if (screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      return;
-    }
-    // Play screen.
-    if (state.night) {
-      if (hitButton(BUTTONS.night, click.x, click.y)) {
-        playSound(world.startDay());
-        if (state.over === 'win') endGame();
-      }
-      return;
-    }
-    const hit = hitTest(click.x, click.y);
-    if (hit !== null) {
-      if (hit.kind === 'seed') {
-        // An empty card buys one seed; a stocked card selects it.
-        if ((state.seeds[CROPS[hit.index].id] ?? 0) <= 0) {
-          playSound(world.buySeed(hit.index));
+function handlePlayClick(x, y) {
+  // Seed cards: owned → select for planting; empty → buy one if affordable.
+  for (const card of LAYOUT.seedCards) {
+    if (hit(card, x, y)) {
+      const owned = world.seeds[card.crop] || 0;
+      if (owned > 0) {
+        tool = "plant";
+        selectedCrop = card.crop;
+        sfx.click();
+      } else {
+        const res = buySeed(world, card.crop);
+        if (res.ok) {
+          tool = "plant";
+          selectedCrop = card.crop;
+          sfx.buy();
+          toast(`Bought a ${cropById(card.crop).name} seed for ${res.cost} coins.`);
         } else {
-          state.tool = 'seed';
-          state.seedIndex = hit.index;
-          audio.plant();
+          sfx.error();
+          toast("Not enough coins for that seed — sell your basket first.");
         }
-      } else if (hit.kind === 'tool') {
-        if (hit.tool === 'spray') playSound(world.sprayAll());
-        else {
-          state.tool = hit.tool;
-          audio.plant();
-        }
-      } else if (hit.kind === 'sell') {
-        playSound(world.sellBasket());
-      } else if (hit.kind === 'endDay') {
-        const events = world.endDay();
-        playSound(events);
-        if (events & EVENT_WIN) {
-          // The win screen shows after the night report is dismissed; endDay already
-          // set over='win', so dismiss the report straight to the over screen.
-          if (!state.night) endGame();
-        } else if (events & EVENT_OVER) endGame();
-        announce(`Day ${state.day} begins.`);
       }
       return;
     }
-    const plot = world.plotAt(click.x, click.y);
-    if (plot >= 0) {
-      const events = world.useTool(plot);
-      playSound(events);
-      if (events & EVENT_OVER) endGame();
+  }
+  // Tool buttons.
+  for (const [name, rect] of Object.entries(LAYOUT.tools)) {
+    if (hit(rect, x, y)) {
+      tool = name;
+      sfx.click();
+      return;
     }
   }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_MUTE) {
-      audio.setMuted(!audio.isMuted());
-      announce(audio.isMuted() ? 'Muted.' : 'Sound on.');
+  // Market stall.
+  if (hit(LAYOUT.sellButton, x, y)) {
+    const res = sellBasket(world);
+    if (res.ok) {
+      sfx.coin();
+      burst(1080, 670, "#ffd23e", 14, "spark");
+      toast(`Sold the basket for ${res.total} coins!`);
+    } else {
+      sfx.error();
+      toast("The basket is empty — harvest a ripe crop first.");
     }
-    if (actions & ACTION_CONFIRM) {
-      audio.unlock();
-      if (screen === SCREEN_TITLE) startGame();
-      else if (screen === SCREEN_OVER) startGame();
-      else if (screen === SCREEN_PAUSED) screen = SCREEN_PLAY;
-      else if (world.state.night) {
-        playSound(world.startDay());
-        if (world.state.over === 'win') endGame();
+    return;
+  }
+  // End the day.
+  if (hit(LAYOUT.endDayButton, x, y)) {
+    doEndDay();
+    return;
+  }
+  // Beds: apply the current tool.
+  for (let i = 0; i < LAYOUT.beds.length; i++) {
+    if (!hit(LAYOUT.beds[i], x, y)) continue;
+    const bed = world.beds[i];
+    const c = bedCenter(i);
+    if (tool === "plant") {
+      const res = plant(world, i, selectedCrop);
+      if (res.ok) {
+        sfx.plant();
+        burst(c.x, c.y, "#7bc950", 10, "spark");
+        if (!taught.plant) {
+          taught.plant = true;
+          toast(`Planted ${cropById(selectedCrop).name}! Water it so it grows tonight.`);
+        }
+      } else if (res.reason === "occupied") {
+        sfx.error();
+        toast("That bed is already planted.");
+      } else if (res.reason === "weed") {
+        sfx.error();
+        toast("A weed is in the way — shovel it first.");
+      } else if (res.reason === "no-seed") {
+        sfx.error();
+        toast("Out of that seed — click its card to buy more.");
       }
-    }
-    if (actions & ACTION_PAUSE) {
-      if (screen === SCREEN_PLAY) {
-        screen = SCREEN_PAUSED;
-        announce('Paused.');
-      } else if (screen === SCREEN_PAUSED) {
-        screen = SCREEN_PLAY;
-        announce('Playing.');
+    } else if (tool === "water") {
+      const res = water(world, i);
+      if (res.ok) {
+        sfx.water();
+        burst(c.x, c.y - 20, "#4aa3df", 16, "drop");
+        if (res.saved) toast("Saved a wilted crop with water!");
+        else if (!taught.water) {
+          taught.water = true;
+          toast("Watered! Moist beds grow overnight.");
+        }
       }
-    }
-    if (actions & ACTION_END_DAY && screen === SCREEN_PLAY && !world.state.night) {
-      const events = world.endDay();
-      playSound(events);
-      if (events & EVENT_WIN) {
-        if (!world.state.night) endGame();
-      } else if (events & EVENT_OVER) endGame();
-    }
-    const toolKey = input.takeToolKey();
-    if (toolKey && screen === SCREEN_PLAY) {
-      world.state.tool = toolKey;
-    }
-    const seedKey = input.takeSeedKey();
-    if (seedKey >= 0 && seedKey < 6 && screen === SCREEN_PLAY) {
-      world.state.tool = 'seed';
-      world.state.seedIndex = seedKey;
-    }
-  }
-
-  function step() {
-    world.tick(STEP);
-  }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    handleClick(input.takeClick());
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
+    } else if (tool === "spray") {
+      const res = spray(world, i);
+      if (res.ok) {
+        sfx.spray();
+        toast("Sprayed the aphids away.");
+      } else {
+        sfx.error();
+        toast(res.reason === "no-pests" ? "No aphids on this bed." : "Out of spray!");
+      }
+    } else if (tool === "shovel") {
+      const res = shovel(world, i);
+      if (res.ok) {
+        sfx.shovel();
+        burst(c.x, c.y, "#3e7d2e", 10, "spark");
+        toast("Weed cleared — the bed is ready to plant.");
+      } else {
+        sfx.error();
+        toast("No weed on this bed.");
       }
     } else {
-      accumulator = 0;
+      // Hand: squash aphids, harvest ripe crops, or explain what to do.
+      if (bed.aphids) {
+        squash(world, i);
+        sfx.squash();
+        burst(c.x, c.y - 10, "#222", 8, "spark");
+        toast("Squashed! Aphids no longer block this bed.");
+      } else if (bed.crop && isRipe(bed)) {
+        const res = harvest(world, i);
+        sfx.harvest();
+        burst(c.x, c.y - 10, "#ffd23e", 16, "spark");
+        if (!taught.harvest) {
+          taught.harvest = true;
+          toast(`Harvested a ${cropById(res.crop).name}! Sell it at the market stall.`);
+        }
+      } else if (bed.weed) {
+        sfx.error();
+        toast("A weed is in the way — pick the shovel.");
+      } else if (bed.crop) {
+        sfx.error();
+        toast("Not ripe yet — water it and sleep a night or two.");
+      } else {
+        toast("Empty bed — pick a seed card, then click here to plant.");
+      }
     }
-    if (world.state.over === 'win' && screen === SCREEN_PLAY && !world.state.night) endGame();
-    renderer.draw(world.state, screen, best, input.mouse(), world.state.time);
+    return;
+  }
+}
+
+function handleClick(x, y) {
+  if (screen === "title") {
+    startGame();
+    return;
+  }
+  if (screen === "night") {
+    screen = "play";
+    sfx.click();
+    return;
+  }
+  if (screen === "victory" || screen === "bankrupt") {
+    if (hit(LAYOUT.playAgain, x, y)) restart();
+    return;
+  }
+  if (screen === "play" && !paused) handlePlayClick(x, y);
+}
+
+// ---- Loop, keys, test hook, shot mode ----
+
+let last = performance.now();
+let firstFrame = true;
+
+function frame(now) {
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+
+  if (!shotMode) {
+    for (const key of input.drainKeys()) {
+      if (key === "m") {
+        muted = !muted;
+        setMuted(muted);
+        toast(muted ? "Muted." : "Sound on.");
+      } else if (key === "p" && screen === "play") {
+        paused = !paused;
+      }
+    }
+    if (!paused) {
+      for (const click of input.drainClicks()) handleClick(click.x, click.y);
+    } else {
+      input.drainClicks();
+    }
   }
 
-  // Leaving the tab pauses a running game rather than letting the garden sit unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
+  toasts.forEach((t) => {
+    t.life -= dt;
   });
+  toasts = toasts.filter((t) => t.life > 0);
+  particles.forEach((p) => {
+    p.life -= dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += (p.kind === "drop" ? 320 : -30) * dt;
+  });
+  particles = particles.filter((p) => p.life > 0);
 
-  announce('Sunpatch Garden. Press Space or click to start.');
+  // In shot mode the animation time is frozen, so captures are deterministic.
+  // 393ms is picked so the title screen's blinking "click to start" line is
+  // at full brightness (sin(393 * 0.004) is ~1).
+  const t = shotMode ? 393 : now;
+  draw(ctx, {
+    world, screen, tool, selectedCrop,
+    mouse: shotMode ? stagedMouse : input.mouse(),
+    particles, toasts, nightReport, paused, muted,
+  }, t);
+
+  if (firstFrame) {
+    firstFrame = false;
+    window.__sunpatchReady = true;
+    if (shotMode) window.__shotReady = true;
+  }
   requestAnimationFrame(frame);
 }
 
-if (shot) runShot(shot);
-else runGame();
+// Shot mode: stage the frame from the real rules and freeze it.
+if (shotMode) {
+  const n = parseInt(shotParam, 10) || 1;
+  const staged = buildShot(n);
+  world = staged.world;
+  screen = staged.screen;
+  tool = staged.tool;
+  selectedCrop = staged.selectedCrop;
+  stagedMouse = staged.mouse;
+  particles = [];
+  toasts = [];
+}
+
+// Test hook: the headless play-test drives the same functions the UI calls.
+window.__sunpatch = {
+  get world() { return world; },
+  get screen() { return screen; },
+  get tool() { return tool; },
+  get paused() { return paused; },
+  get muted() { return muted; },
+  layout: LAYOUT,
+  crops: CROPS,
+  start: startGame,
+  restart,
+  doEndDay,
+  clickAt(x, y) { handleClick(x, y); },
+  actions: {
+    plant, water, harvest, sellBasket, buySeed, spray, shovel, squash,
+    endDay, autopilotDay, autopilotYear, computeScore, isRipe,
+    basketCount, basketValue, cropById,
+  },
+  newGame(s) {
+    world = createWorld(s === undefined ? seed : s);
+    screen = "play";
+    tool = "hand";
+    selectedCrop = "radish";
+    nightReport = null;
+    particles = [];
+    toasts = [];
+    taught = { plant: false, water: false, harvest: false };
+    paused = false;
+    return world;
+  },
+};
+
+requestAnimationFrame(frame);
